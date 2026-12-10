@@ -5,6 +5,7 @@ import mori
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.platforms import current_platform
@@ -50,6 +51,16 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def supports_async(self) -> bool:
         return False
+
+    @staticmethod
+    def _max_tokens_across_dp(num_tokens: int) -> int:
+        """The largest token count of any DP rank this step (this rank's
+        count without DP metadata)."""
+        if is_forward_context_available():
+            dp_metadata = get_forward_context().dp_metadata
+            if dp_metadata is not None:
+                return max(num_tokens, int(dp_metadata.num_tokens_across_dp_cpu.max()))
+        return num_tokens
 
     def prepare(
         self,
@@ -110,13 +121,19 @@ class MoriPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # the pre-dispatch tensor (ROCm/mori#475).
         self._dispatch_topk_ids = topk_ids
 
+        # A mixed MoRI op (MORI_SMALL_LL=1) chooses its kernels from the
+        # largest token count of any rank, so every rank takes the same path.
+        hint = {}
+        if getattr(self.mori_op, "accepts_max_tokens_hint", False):
+            hint["max_tokens_across_ranks"] = self._max_tokens_across_dp(a1.shape[0])
+
         (
             dispatch_a1,
             dispatch_weights,
             dispatch_scale,
             dispatch_ids,
             dispatch_recv_token_num,
-        ) = self.mori_op.dispatch(a1, topk_weights, scale, topk_ids)
+        ) = self.mori_op.dispatch(a1, topk_weights, scale, topk_ids, **hint)
 
         expert_tokens_meta = mk.ExpertTokensMetadata(
             expert_num_tokens=dispatch_recv_token_num, expert_num_tokens_cpu=None
